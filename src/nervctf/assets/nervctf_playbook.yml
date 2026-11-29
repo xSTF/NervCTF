@@ -242,6 +242,31 @@
             rsync_opts:
               - "--chown={{ docker_user }}:docker"
 
+    # ── Workspace source upload (build-on-target mode) ────────────────────────
+    # Shared by both remote-monitor and nervctf-tap when building on the target.
+    - name: Reset build source dir
+      file:
+        path: "{{ ctfd_path }}/nervctf-src"
+        state: absent
+      when: build_on_target | default(false) | bool
+
+    - name: Create build source dir
+      file:
+        path: "{{ ctfd_path }}/nervctf-src"
+        state: directory
+        owner: "{{ docker_user }}"
+        group: docker
+        mode: "0755"
+      when: build_on_target | default(false) | bool
+
+    - name: Upload workspace source (build-on-target mode)
+      unarchive:
+        src: "{{ src_tarball }}"
+        dest: "{{ ctfd_path }}/nervctf-src"
+        owner: "{{ docker_user }}"
+        group: docker
+      when: build_on_target | default(false) | bool
+
     # ── Remote Monitor Docker image ────────────────────────────────────────────
     # NOTE: Build the image BEFORE starting CTFd so that if a previous
     # docker-compose.override.yml is already on disk (reinstall scenario),
@@ -254,9 +279,9 @@
         owner: "{{ docker_user }}"
         group: docker
         mode: "0755"
-      when: monitor_binary is defined
+      when: monitor_deploy | default(false) | bool
 
-    - name: Copy remote-monitor binary
+    - name: Copy remote-monitor binary (prebuilt mode)
       copy:
         src: "{{ monitor_binary }}"
         dest: "{{ ctfd_path }}/remote-monitor/remote-monitor"
@@ -269,6 +294,14 @@
     - name: Write remote-monitor Dockerfile
       copy:
         content: |
+          {% if build_on_target | default(false) | bool %}
+          FROM {{ rust_image | default('rust:bookworm') }} AS build
+          WORKDIR /src
+          COPY . .
+          ENV RUSTFLAGS="" CFLAGS="" CXXFLAGS=""
+          RUN cargo build --release --locked -p remote-monitor -j {{ build_jobs | default(2) }} && \
+              cp target/release/remote-monitor /remote-monitor
+          {% endif %}
           FROM debian:bookworm-slim
           RUN apt-get update && apt-get install -y --no-install-recommends \
                   ca-certificates curl gnupg libsqlite3-0 openssh-client && \
@@ -289,19 +322,26 @@
             chmod 600 /root/.ssh/config\n\
           fi\n\
           exec "$@"\n' > /entrypoint.sh && chmod +x /entrypoint.sh
+          {% if build_on_target | default(false) | bool %}
+          COPY --from=build /remote-monitor /usr/local/bin/remote-monitor
+          {% else %}
           COPY remote-monitor /usr/local/bin/remote-monitor
+          {% endif %}
           ENTRYPOINT ["/entrypoint.sh"]
           CMD ["/usr/local/bin/remote-monitor"]
         dest: "{{ ctfd_path }}/remote-monitor/Dockerfile"
         owner: "{{ docker_user }}"
         group: docker
         mode: "0644"
-      when: monitor_binary is defined
+      when: monitor_deploy | default(false) | bool
 
     - name: Build remote-monitor Docker image
-      command: docker build -t nervctf-monitor:latest {{ ctfd_path }}/remote-monitor
+      command: >-
+        docker build -f {{ ctfd_path }}/remote-monitor/Dockerfile
+        -t nervctf-monitor:latest
+        {{ ctfd_path }}/{{ 'nervctf-src' if (build_on_target | default(false) | bool) else 'remote-monitor' }}
       become_user: "{{ docker_user }}"
-      when: monitor_binary is defined
+      when: monitor_deploy | default(false) | bool
 
     # ── nervctf-tap Docker image (instance traffic-capture sidecar) ───────────
     # Replaces nervctf-proxy. The tap is a byte-transparent L4 relay: it records the
@@ -314,9 +354,9 @@
         owner: "{{ docker_user }}"
         group: docker
         mode: "0755"
-      when: tap_binary is defined
+      when: tap_deploy | default(false) | bool
 
-    - name: Copy nervctf-tap binary
+    - name: Copy nervctf-tap binary (prebuilt mode)
       copy:
         src: "{{ tap_binary }}"
         dest: "{{ ctfd_path }}/nervctf-tap/nervctf-tap"
@@ -332,19 +372,34 @@
     - name: Write nervctf-tap Dockerfile
       copy:
         content: |
+          {% if build_on_target | default(false) | bool %}
+          FROM {{ rust_image | default('rust:bookworm') }} AS build
+          WORKDIR /src
+          COPY . .
+          ENV RUSTFLAGS="" CFLAGS="" CXXFLAGS=""
+          RUN cargo build --release --locked -p nervctf-tap -j {{ build_jobs | default(2) }} && \
+              cp target/release/nervctf-tap /nervctf-tap
+          {% endif %}
           FROM debian:bookworm-slim
+          {% if build_on_target | default(false) | bool %}
+          COPY --from=build /nervctf-tap /usr/local/bin/nervctf-tap
+          {% else %}
           COPY nervctf-tap /usr/local/bin/nervctf-tap
+          {% endif %}
           ENTRYPOINT ["/usr/local/bin/nervctf-tap"]
         dest: "{{ ctfd_path }}/nervctf-tap/Dockerfile"
         owner: "{{ docker_user }}"
         group: docker
         mode: "0644"
-      when: tap_binary is defined
+      when: tap_deploy | default(false) | bool
 
     - name: Build nervctf-tap Docker image
-      command: docker build -t nervctf-tap:latest {{ ctfd_path }}/nervctf-tap
+      command: >-
+        docker build -f {{ ctfd_path }}/nervctf-tap/Dockerfile
+        -t nervctf-tap:latest
+        {{ ctfd_path }}/{{ 'nervctf-src' if (build_on_target | default(false) | bool) else 'nervctf-tap' }}
       become_user: "{{ docker_user }}"
-      when: tap_binary is defined
+      when: tap_deploy | default(false) | bool
 
     # ── Capture directory ─────────────────────────────────────────────────────
     # Bind-mounted into each tap sidecar (read-write) and into remote-monitor
@@ -1898,14 +1953,33 @@
     # on THIS host, so the image has to exist here. The nervctf-proxy image this
     # replaces was only ever built on the primary host, so a split-machine deployment
     # that opted into log_proxy would have failed with "image not found".
+    - name: Reset build source dir on runner
+      file:
+        path: /opt/nervctf/nervctf-src
+        state: absent
+      when: build_on_target | default(false) | bool
+
+    - name: Create build source dir on runner
+      file:
+        path: /opt/nervctf/nervctf-src
+        state: directory
+        mode: "0755"
+      when: build_on_target | default(false) | bool
+
+    - name: Upload workspace source to runner (build-on-target mode)
+      unarchive:
+        src: "{{ src_tarball }}"
+        dest: /opt/nervctf/nervctf-src
+      when: build_on_target | default(false) | bool
+
     - name: Ensure nervctf-tap directory exists on runner
       file:
         path: /opt/nervctf/tap
         state: directory
         mode: "0755"
-      when: tap_binary is defined
+      when: tap_deploy | default(false) | bool
 
-    - name: Copy nervctf-tap binary to runner
+    - name: Copy nervctf-tap binary to runner (prebuilt mode)
       copy:
         src: "{{ tap_binary }}"
         dest: /opt/nervctf/tap/nervctf-tap
@@ -1915,16 +1989,31 @@
     - name: Write nervctf-tap Dockerfile on runner
       copy:
         content: |
+          {% if build_on_target | default(false) | bool %}
+          FROM {{ rust_image | default('rust:bookworm') }} AS build
+          WORKDIR /src
+          COPY . .
+          ENV RUSTFLAGS="" CFLAGS="" CXXFLAGS=""
+          RUN cargo build --release --locked -p nervctf-tap -j {{ build_jobs | default(2) }} && \
+              cp target/release/nervctf-tap /nervctf-tap
+          {% endif %}
           FROM debian:bookworm-slim
+          {% if build_on_target | default(false) | bool %}
+          COPY --from=build /nervctf-tap /usr/local/bin/nervctf-tap
+          {% else %}
           COPY nervctf-tap /usr/local/bin/nervctf-tap
+          {% endif %}
           ENTRYPOINT ["/usr/local/bin/nervctf-tap"]
         dest: /opt/nervctf/tap/Dockerfile
         mode: "0644"
-      when: tap_binary is defined
+      when: tap_deploy | default(false) | bool
 
     - name: Build nervctf-tap Docker image on runner
-      command: docker build -t nervctf-tap:latest /opt/nervctf/tap
-      when: tap_binary is defined
+      command: >-
+        docker build -f /opt/nervctf/tap/Dockerfile
+        -t nervctf-tap:latest
+        {{ '/opt/nervctf/nervctf-src' if (build_on_target | default(false) | bool) else '/opt/nervctf/tap' }}
+      when: tap_deploy | default(false) | bool
 
     - name: Ensure nervctf capture directory exists on runner
       file:

@@ -158,6 +158,143 @@ fn find_monitor_binary() -> Option<PathBuf> {
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BuildMode { Auto, Source, Prebuilt }
+
+/// `NERVCTF_BUILD` env var wins over `.nervctf.yml: monitor_build`.
+fn build_mode(config: &Config) -> Result<BuildMode> {
+    let raw = std::env::var("NERVCTF_BUILD").ok().or_else(|| config.monitor_build.clone());
+    parse_build_mode(raw.as_deref())
+}
+
+fn parse_build_mode(raw: Option<&str>) -> Result<BuildMode> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("auto") => Ok(BuildMode::Auto),
+        Some("source") => Ok(BuildMode::Source),
+        Some("prebuilt") => Ok(BuildMode::Prebuilt),
+        Some(o) => Err(anyhow!("monitor_build is '{}'; use one of: auto, source, prebuilt", o)),
+    }
+}
+
+struct BuildPlan {
+    monitor_binary: Option<PathBuf>,
+    tap_binary: Option<PathBuf>,
+    src_tarball: Option<PathBuf>,
+    _tmp: Option<tempfile::TempDir>, // keeps the tarball alive until ansible finishes
+}
+
+impl BuildPlan {
+    fn on_target(&self) -> bool { self.src_tarball.is_some() }
+    fn monitor_deploys(&self) -> bool { self.on_target() || self.monitor_binary.is_some() }
+    fn tap_deploys(&self) -> bool { self.on_target() || self.tap_binary.is_some() }
+
+    fn push_evars(&self, evars: &mut Vec<String>) {
+        if let Some(t) = &self.src_tarball {
+            evars.push("build_on_target=true".into());
+            evars.push(format!("src_tarball={}", t.display()));
+            evars.push("monitor_deploy=true".into());
+            evars.push("tap_deploy=true".into());
+        } else {
+            if let Some(b) = &self.monitor_binary {
+                evars.push("monitor_deploy=true".into());
+                evars.push(format!("monitor_binary={}", b.display()));
+            }
+            if let Some(b) = &self.tap_binary {
+                evars.push("tap_deploy=true".into());
+                evars.push(format!("tap_binary={}", b.display()));
+            }
+        }
+    }
+
+    fn describe(&self) {
+        if self.on_target() {
+            println!("  remote-monitor + nervctf-tap: will be BUILT FROM SOURCE on the target (Docker)");
+            return;
+        }
+        match &self.monitor_binary {
+            Some(p) => println!("  remote-monitor: prebuilt {}", p.display()),
+            None => println!("  [!] remote-monitor: nothing to deploy (no binary, no source)"),
+        }
+        match &self.tap_binary {
+            Some(p) => println!("  nervctf-tap:    prebuilt {}", p.display()),
+            None => println!("  [!] nervctf-tap: nothing to deploy (capture challenges will fail)"),
+        }
+    }
+}
+
+fn make_source_tarball() -> Result<(PathBuf, tempfile::TempDir)> {
+    let root = find_workspace_root().ok_or_else(|| anyhow!(
+        "building on the target needs the workspace source, but no Cargo workspace was found \
+         from the current directory or next to this executable. Run from a checkout, or set \
+         monitor_build: prebuilt."
+    ))?;
+    if !root.join("Cargo.lock").exists() {
+        return Err(anyhow!("{} has no Cargo.lock (needed for --locked)", root.display()));
+    }
+    let tmp = tempdir()?;
+    let out = tmp.path().join("nervctf-src.tar.gz");
+    // Add any other workspace members that live outside src/ to this list.
+    let status = Command::new("tar")
+        .args(["--exclude=target", "--exclude=.git", "-czf"])
+        .arg(&out).arg("-C").arg(&root)
+        .args(["Cargo.toml", "Cargo.lock", "src"])
+        .status()
+        .map_err(|e| anyhow!("failed to run tar: {e}"))?;
+    if !status.success() {
+        return Err(anyhow!("tar failed while packaging the workspace source"));
+    }
+    Ok((out, tmp))
+}
+
+fn missing_binaries_error(has_monitor: bool, has_tap: bool) -> anyhow::Error {
+    let mut missing = Vec::new();
+    if !has_monitor {
+        missing.push("remote-monitor");
+    }
+    if !has_tap {
+        missing.push("nervctf-tap");
+    }
+    anyhow!(
+        "Missing prebuilt binary/binaries: {}.\n\
+         Either:\n\
+         - Put the prebuilt binaries next to `nervctf` (or build them locally), or\n\
+         - Set `monitor_build: source` in .nervctf.yml (or NERVCTF_BUILD=source) to build from source on the target.",
+        missing.join(", ")
+    )
+}
+
+fn resolve_auto(monitor_binary: Option<PathBuf>, tap_binary: Option<PathBuf>) -> Result<BuildPlan> {
+    if monitor_binary.is_some() && tap_binary.is_some() {
+        Ok(BuildPlan {
+            monitor_binary,
+            tap_binary,
+            src_tarball: None,
+            _tmp: None,
+        })
+    } else {
+        Err(missing_binaries_error(
+            monitor_binary.is_some(),
+            tap_binary.is_some(),
+        ))
+    }
+}
+
+fn resolve_build(mode: BuildMode) -> Result<BuildPlan> {
+    let prebuilt = || (find_monitor_binary(), find_tap_binary());
+    let from_binaries = |m, t| BuildPlan { monitor_binary: m, tap_binary: t, src_tarball: None, _tmp: None };
+    let from_source = |(tar, tmp)| BuildPlan {
+        monitor_binary: None, tap_binary: None, src_tarball: Some(tar), _tmp: Some(tmp),
+    };
+    match mode {
+        BuildMode::Prebuilt => { let (m, t) = prebuilt(); Ok(from_binaries(m, t)) }
+        BuildMode::Source => Ok(from_source(make_source_tarball()?)),
+        BuildMode::Auto => {
+            let (m, t) = prebuilt();
+            resolve_auto(m, t)
+        }
+    }
+}
+
 fn find_tap_binary() -> Option<PathBuf> {
     // Names to search for, in preference order (musl static first — no interpreter issues)
     const NAMES: &[&str] = &[
@@ -688,38 +825,15 @@ pub fn run_setup() -> Result<()> {
     save_config(&config, &config_path)?;
     println!("  [ok] config saved to {}", config_path.display());
 
-    // ── Find remote-monitor binary ─────────────────────────────────────────────
-    let monitor_binary = find_monitor_binary();
-    if monitor_binary.is_none() {
-        println!(
-            "\n[!] remote-monitor binary not found. Build it first with:\n\
-             cargo build --release --target x86_64-unknown-linux-musl -p remote-monitor\n\
-             The Remote Monitor will NOT be deployed in this run."
-        );
-    } else {
-        println!(
-            "  Found remote-monitor binary: {}",
-            monitor_binary.as_ref().unwrap().display()
-        );
-    }
+    // ── Find remote-monitor & nervctf-tap binaries / build plan ───────────────
+    let plan = resolve_build(build_mode(&config)?)?;
+    plan.describe();
 
     // ── Find CTFd plugin source ────────────────────────────────────────────────
     let plugin_src = find_plugin_src();
     match &plugin_src {
         Some(p) => println!("  Found CTFd plugin: {}", p.display()),
         None => println!("  [!] CTFd plugin not found -- plugin will not be deployed."),
-    }
-
-    // ── Find nervctf-tap binary (instance traffic-capture sidecar) ────────────
-    let tap_binary = find_tap_binary();
-    match &tap_binary {
-        Some(p) => println!("  Found nervctf-tap binary: {}", p.display()),
-        None => println!(
-            "  [!] nervctf-tap binary not found -- instances that ask for capture \
-             (capture: tap, or the superseded log_proxy: true) will FAIL to provision. \
-             Build it with:\n\
-             cargo build --release --target x86_64-unknown-linux-musl -p nervctf-tap"
-        ),
     }
 
     // ── Build ansible extra-vars ───────────────────────────────────────────────
@@ -731,14 +845,9 @@ pub fn run_setup() -> Result<()> {
         format!("max_concurrent_provisions={}", config.max_concurrent_provisions.unwrap_or(4)),
         format!("max_instances_per_team={}", config.max_instances_per_team.unwrap_or(0)),
     ];
-    if let Some(ref bin) = monitor_binary {
-        evars.push(format!("monitor_binary={}", bin.display()));
-    }
+    plan.push_evars(&mut evars); 
     if let Some(ref plugin) = plugin_src {
         evars.push(format!("plugin_src={}", plugin.display()));
-    }
-    if let Some(ref bin) = tap_binary {
-        evars.push(format!("tap_binary={}", bin.display()));
     }
     // Only passed when true: an absent var leaves CTFd's bundled nginx untouched,
     // so this cannot change the behaviour of an existing deployment by accident.
@@ -783,15 +892,11 @@ pub fn run_setup() -> Result<()> {
     println!("  Admin Panel:  {}/admin", monitor_url);
     println!("  Token:        {}", monitor_token);
     println!("  Config:       {}", config_path.display());
-    if monitor_binary.is_none() {
-        println!("\n[!] remember to build and deploy the Remote Monitor:");
-        println!("   cargo build --release --target x86_64-unknown-linux-musl -p remote-monitor");
-        println!("   Then re-run `nervctf setup` to deploy it.");
+    if !plan.monitor_deploys() {
+        println!("  [!] Note: Remote Monitor was not deployed (no binary, no source).");
     }
-    if tap_binary.is_none() {
-        println!("\n[!] remember to build and deploy nervctf-tap for instance traffic capture:");
-        println!("   cargo build --release --target x86_64-unknown-linux-musl -p nervctf-tap");
-        println!("   Then re-run `nervctf setup` to deploy it.");
+    if !plan.tap_deploys() {
+        println!("  [!] Note: nervctf-tap was not deployed (capture challenges will fail).");
     }
     // Grafana (host resource monitoring via Prometheus/node-exporter) is always installed.
     if runner_ip.is_some() {
@@ -938,11 +1043,10 @@ pub fn run_upgrade() -> Result<()> {
     let monitor_port = config.monitor_port.as_deref().unwrap_or("33133");
 
     // ── Find local artifacts ───────────────────────────────────────────────────
-    let monitor_binary = find_monitor_binary();
+    let plan = resolve_build(build_mode(&config)?)?;
     let plugin_src = find_plugin_src();
-    let tap_binary = find_tap_binary();
 
-    if monitor_binary.is_none() && plugin_src.is_none() {
+    if !plan.monitor_deploys() && plugin_src.is_none() {
         return Err(anyhow!(
             "Neither the remote-monitor binary nor the CTFd plugin could be found locally.\n\
              Build the binary first:\n\
@@ -952,17 +1056,11 @@ pub fn run_upgrade() -> Result<()> {
 
     println!("Target:   {}@{}", monitor_user, monitor_ip);
     println!("CTFd dir: {}", ctfd_path);
-    match &monitor_binary {
-        Some(p) => println!("Monitor binary: {}", p.display()),
-        None     => println!("[!] remote-monitor binary not found — skipping binary upgrade"),
-    }
+    plan.describe();
+
     match &plugin_src {
         Some(p) => println!("CTFd plugin:    {}", p.display()),
         None     => println!("[!] CTFd plugin not found — skipping plugin upgrade"),
-    }
-    match &tap_binary {
-        Some(p) => println!("Tap binary:     {}", p.display()),
-        None     => println!("[!] nervctf-tap binary not found — skipping traffic-capture sidecar upgrade"),
     }
 
     println!();
@@ -982,14 +1080,9 @@ pub fn run_upgrade() -> Result<()> {
         format!("max_concurrent_provisions={}", config.max_concurrent_provisions.unwrap_or(4)),
         format!("max_instances_per_team={}", config.max_instances_per_team.unwrap_or(0)),
     ];
-    if let Some(ref bin) = monitor_binary {
-        evars.push(format!("monitor_binary={}", bin.display()));
-    }
+    plan.push_evars(&mut evars);
     if let Some(ref plugin) = plugin_src {
         evars.push(format!("plugin_src={}", plugin.display()));
-    }
-    if let Some(ref bin) = tap_binary {
-        evars.push(format!("tap_binary={}", bin.display()));
     }
     // Only passed when true: an absent var leaves CTFd's bundled nginx untouched,
     // so this cannot change the behaviour of an existing deployment by accident.
@@ -1127,5 +1220,37 @@ mod user_mode_tests {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn parse_build_mode_accepts_known_modes_and_rejects_unknown() {
+        use super::{parse_build_mode, BuildMode};
+        assert_eq!(parse_build_mode(None).unwrap(), BuildMode::Auto);
+        assert_eq!(parse_build_mode(Some("")).unwrap(), BuildMode::Auto);
+        assert_eq!(parse_build_mode(Some(" auto ")).unwrap(), BuildMode::Auto);
+        assert_eq!(parse_build_mode(Some("source")).unwrap(), BuildMode::Source);
+        assert_eq!(parse_build_mode(Some("prebuilt")).unwrap(), BuildMode::Prebuilt);
+        assert!(parse_build_mode(Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn auto_mode_fails_loudly_when_binaries_are_missing() {
+        use super::resolve_auto;
+        use std::path::PathBuf;
+
+        let err = resolve_auto(None, None).err().expect("both missing");
+        let msg = err.to_string();
+        assert!(msg.contains("remote-monitor, nervctf-tap"), "{}", msg);
+        assert!(msg.contains("monitor_build: source"), "{}", msg);
+
+        let err_tap = resolve_auto(Some(PathBuf::from("/tmp/remote-monitor")), None)
+            .err()
+            .expect("tap missing");
+        assert!(err_tap.to_string().contains("nervctf-tap"), "{}", err_tap);
+
+        assert!(resolve_auto(
+            Some(PathBuf::from("/tmp/remote-monitor")),
+            Some(PathBuf::from("/tmp/nervctf-tap")),
+        ).is_ok());
     }
 }

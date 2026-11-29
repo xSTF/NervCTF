@@ -163,11 +163,22 @@ impl CtfdClient {
 
     /// Upload a file using the async client (safe to call from within tokio).
     pub async fn upload_file(&self, endpoint: &str, form: reqwest::multipart::Form) -> Result<()> {
+        self.upload_file_with_timeout(endpoint, form, Duration::from_secs(120))
+            .await
+    }
+
+    /// Like `upload_file`, with an explicit timeout (for synchronous image builds).
+    pub async fn upload_file_with_timeout(
+        &self,
+        endpoint: &str,
+        form: reqwest::multipart::Form,
+        timeout: Duration,
+    ) -> Result<()> {
         let url = format!("{}{}{}", self.base_url, BASE_PATH, endpoint);
         let response = self
             .client
             .post(&url)
-            .timeout(Duration::from_secs(120))
+            .timeout(timeout)
             .header("Accept", "application/json")
             .multipart(form)
             .send()

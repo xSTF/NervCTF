@@ -789,10 +789,27 @@ def _maybe_complete_setup(app):
                     db.session.add(Configs(key=key, value=value))
                 else:
                     row.value = value
+            # CTFd's visibility decorators return None (causing Flask 500 TypeError)
+            # when these keys are missing from `configs`. Seed CTFd's standard
+            # defaults if absent so /challenges, /users, and /scoreboard work
+            # immediately after auto-setup.
+            for key, default_val in (
+                ("challenge_visibility", "public"),
+                ("account_visibility", "public"),
+                ("score_visibility", "public"),
+                ("registration_visibility", "public"),
+            ):
+                if Configs.query.filter_by(key=key).first() is None:
+                    db.session.add(Configs(key=key, value=default_val))
             _ensure_index_page(
                 event_name, os.environ.get("NERVCTF_EVENT_DESCRIPTION", "")
             )
             db.session.commit()
+            try:
+                from CTFd.cache import clear_config
+                clear_config()
+            except Exception:
+                pass
             logger.info("NervCTF completed CTFd first-run setup (admin=%s)", admin_user)
     except Exception as exc:
         # During `flask db upgrade` the core tables may not exist yet; that is

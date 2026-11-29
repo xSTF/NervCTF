@@ -187,11 +187,15 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Run the CTFd compatibility probe and persist the result to SQLite.
+    // Run the CTFd compatibility probe and persist the result to SQLite once
+    // MariaDB has a populated `challenges` table (don't poison the cache if the
+    // monitor booted while MariaDB/CTFd was still initializing).
     tracing::info!("Running CTFd compatibility probe...");
     let probe_result = ctfd_db::run_probe(&ctfd_pool).await;
-    if let Err(e) = db::save_probe_result(&db, &probe_result) {
-        tracing::warn!("Failed to persist probe result: {}", e);
+    if !probe_result.challenges_cols.is_empty() {
+        if let Err(e) = db::save_probe_result(&db, &probe_result) {
+            tracing::warn!("Failed to persist probe result: {}", e);
+        }
     }
     // Log a one-line summary; warn with per-note detail when any capability is broken.
     let broken: Vec<&str> = [

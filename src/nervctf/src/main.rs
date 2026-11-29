@@ -660,13 +660,29 @@ async fn deploy_challenges(
 
     // Fetch stored probe to check for blocking compatibility issues.
     // Uses the cached result (no refresh) — fast, no extra MariaDB queries.
-    let probe_result = client
+    // If the cached probe reports dynamic_scoring == "broken" (which commonly happens
+    // when remote-monitor booted before MariaDB/CTFd finished initializing), refresh
+    // once before blocking deploy.
+    let mut probe_result = client
         .execute::<ProbeData, serde_json::Value>(
             reqwest::Method::GET,
             "/admin/probe",
             None::<&serde_json::Value>,
         )
         .await;
+
+    if matches!(&probe_result, Ok(Some(p)) if p.cap_dynamic_scoring == "broken") {
+        if let Ok(Some(fresh)) = client
+            .execute::<ProbeData, serde_json::Value>(
+                reqwest::Method::GET,
+                "/admin/probe?refresh=true",
+                None::<&serde_json::Value>,
+            )
+            .await
+        {
+            probe_result = Ok(Some(fresh));
+        }
+    }
 
     match probe_result {
         Ok(Some(probe)) => {
@@ -1141,7 +1157,14 @@ async fn deploy_instance(
                                         .mime_str("application/gzip")
                                         .unwrap(),
                                 );
-                            match monitor_client.upload_file("/instance/build-compose", form).await {
+                            match monitor_client
+                                .upload_file_with_timeout(
+                                    "/instance/build-compose",
+                                    form,
+                                    std::time::Duration::from_secs(1200),
+                                )
+                                .await
+                            {
                                 Ok(_) => println!("   [ok] compose context uploaded and images built on monitor"),
                                 Err(e) => eprintln!("   [!] monitor compose build failed for '{}': {}", challenge.name, e),
                             }
@@ -1189,7 +1212,14 @@ async fn deploy_instance(
                                     .mime_str("application/gzip")
                                     .unwrap(),
                             );
-                        match monitor_client.upload_file("/instance/build", form).await {
+                        match monitor_client
+                            .upload_file_with_timeout(
+                                "/instance/build",
+                                form,
+                                std::time::Duration::from_secs(1200),
+                            )
+                            .await
+                        {
                             Ok(_) => println!("   [ok] image build triggered on monitor"),
                             Err(e) => eprintln!("   [!] monitor build failed for '{}': {}", challenge.name, e),
                         }

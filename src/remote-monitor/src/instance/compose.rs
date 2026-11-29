@@ -93,6 +93,33 @@ fn tap_service_block(
     loki: &str,
     loki_labels: &str,
 ) -> String {
+    tap_service_block_with_networks(
+        spec,
+        primary_service,
+        primary_internal_port,
+        host_port,
+        team_id,
+        team_name,
+        challenge_name,
+        loki,
+        loki_labels,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tap_service_block_with_networks(
+    spec: &TapSpec,
+    primary_service: &str,
+    primary_internal_port: u32,
+    host_port: u16,
+    team_id: i64,
+    team_name: Option<&str>,
+    challenge_name: &str,
+    loki: &str,
+    loki_labels: &str,
+    networks: &[String],
+) -> String {
     // Compose needs the published port tagged `/udp` for a UDP challenge, or the
     // datagrams never reach the tap.
     let port_spec = if spec.proto == "udp" {
@@ -109,6 +136,12 @@ fn tap_service_block(
     // hand-edited override honest about what is wrong.
     out.push_str("    pull_policy: never\n");
     out.push_str("    restart: unless-stopped\n");
+    if !networks.is_empty() {
+        out.push_str("    networks:\n");
+        for net in networks {
+            out.push_str(&format!("      - {}\n", yaml_quote(net)));
+        }
+    }
     out.push_str("    ports:\n");
     out.push_str(&format!("      - {}\n", yaml_quote(&port_spec)));
     out.push_str("    environment:\n");
@@ -141,6 +174,71 @@ fn tap_service_block(
         yaml_quote(loki_labels)
     ));
     out
+}
+
+/// Extract the networks the `tap` sidecar must join so it can resolve and reach
+/// `primary_service` by service name, while still exposing its published port if
+/// the service's own networks are all `internal: true`.
+fn parse_primary_service_networks(config_json: &[u8], svc_name: &str) -> Vec<String> {
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(config_json) else {
+        return vec![];
+    };
+    let Some(svc_nets) = doc["services"][svc_name]["networks"].as_object() else {
+        return vec![];
+    };
+    if svc_nets.is_empty() {
+        return vec![];
+    }
+    let mut nets: Vec<String> = svc_nets.keys().cloned().collect();
+    // If the service's networks are all `internal: true`, `tap` also needs
+    // `default` so Docker routes traffic to its published host port.
+    let all_internal = nets
+        .iter()
+        .all(|n| doc["networks"][n]["internal"].as_bool().unwrap_or(false));
+    if all_internal && !nets.iter().any(|n| n == "default") {
+        nets.push("default".to_string());
+    }
+    nets
+}
+
+async fn primary_service_networks(
+    compose_file: &Path,
+    svc_name: &str,
+    flag: Option<&str>,
+    flag_delivery: &str,
+    effective_target: Option<&str>,
+) -> Vec<String> {
+    let compose_dir = compose_file.parent().unwrap_or(Path::new("."));
+    let compose_file_str = compose_file.to_string_lossy();
+    let out = if let Some(target) = effective_target {
+        let flag_env = if flag_delivery != "file" {
+            flag.map(|f| format!("FLAG={} ", ssh::shell_quote(f)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let cmd = format!(
+            "cd {} && {}docker compose -f {} config --format json",
+            ssh::shell_quote(&compose_dir.display().to_string()),
+            flag_env,
+            ssh::shell_quote(&compose_file_str),
+        );
+        ssh::output(target, &cmd).await.ok()
+    } else {
+        let mut cmd = compose_cmd().await;
+        cmd.current_dir(compose_dir);
+        cmd.args(["-f", compose_file_str.as_ref(), "config", "--format", "json"]);
+        if flag_delivery != "file" {
+            if let Some(f) = flag {
+                cmd.env("FLAG", f);
+            }
+        }
+        cmd.output().await.ok()
+    };
+    let Some(out) = out.filter(|o| o.status.success()) else {
+        return vec![];
+    };
+    parse_primary_service_networks(&out.stdout, svc_name)
 }
 
 /// Bring up a compose project for a team instance.
@@ -378,7 +476,15 @@ pub async fn up(
                 e
             );
         }
-        override_content.push_str(&tap_service_block(
+        let tap_nets = primary_service_networks(
+            compose_file,
+            svc_name,
+            flag,
+            flag_delivery,
+            effective_target.as_deref(),
+        )
+        .await;
+        override_content.push_str(&tap_service_block_with_networks(
             spec,
             svc_name,
             primary_internal_port,
@@ -388,6 +494,7 @@ pub async fn up(
             challenge_name,
             loki,
             &loki_labels,
+            &tap_nets,
         ));
     }
 
@@ -956,5 +1063,25 @@ mod tests {
         );
         assert!(b.contains("TEAM_NAME: \"\"\n"), "{}", b);
         assert!(!b.contains("None"), "{}", b);
+    }
+
+    #[test]
+    fn tap_joins_primary_service_custom_networks_and_default_when_internal() {
+        let cfg = serde_json::json!({
+            "services": {
+                "app": { "networks": { "chal_net": {} } }
+            },
+            "networks": {
+                "chal_net": { "internal": true }
+            }
+        });
+        let nets = parse_primary_service_networks(cfg.to_string().as_bytes(), "app");
+        assert_eq!(nets, vec!["chal_net".to_string(), "default".to_string()]);
+
+        let block = tap_service_block_with_networks(
+            &spec("tcp"), "app", 3000, 44872, 1, None, "Level 1",
+            "http://loki/push", "team_id=1", &nets,
+        );
+        assert!(block.contains("    networks:\n      - \"chal_net\"\n      - \"default\"\n"), "{}", block);
     }
 }

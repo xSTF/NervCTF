@@ -105,6 +105,13 @@ pub struct Config {
     // First CTFd admin account (applied by `nervctf setup` via the plugin).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admin: Option<AdminConfig>,
+
+    /// How to obtain the `remote-monitor` and `nervctf-tap` binaries:
+    /// - `"auto"` (default): require both prebuilt binaries locally; fail if either is missing.
+    /// - `"source"`: build from source on the target host (Docker).
+    /// - `"prebuilt"`: ship whatever prebuilt binaries are found locally without failing if absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_build: Option<String>,
 }
 
 /// Walk up from `start_dir` looking for `.nervctf.yml` or `.nervctf.yaml`.
