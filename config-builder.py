@@ -146,6 +146,7 @@ def build_file(exists, info, is_dynamic, is_instance):
                 f.write(f"  max_renewals: {info['max_renew']}\n")
             if 'cmd' in info: 
                 f.write(f'  command: "{info['cmd']}"\n')
+            f.write("  log_proxy: true\n")
 
         if info['flag_mode'] == "static":
             f.write("flags:\n")
